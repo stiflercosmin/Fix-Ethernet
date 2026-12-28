@@ -1,0 +1,222 @@
+#!/usr/bin/python3
+import os, subprocess, threading, time, re
+from pathlib import Path
+import gi
+gi.require_version("Gtk","4.0")
+from gi.repository import Gtk, Gdk, GLib, Gio
+
+from panel import PrivacyPanel
+
+def interfaces():
+    def get(p):
+        try: return p.read_text().strip()
+        except OSError: return ""
+    paths = [p for p in Path("/sys/class/net").glob("*")
+             if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}",p.name)
+             and get(p/"type")=="1" and (p/"device").exists()
+             and not (p/"wireless").exists() and not (p/"phy80211").exists()]
+    return [p.name for p in sorted(paths,key=lambda p:(get(p/"carrier")!="1",p.name))]
+DEVICES=interfaces()
+NIC = DEVICES[0] if DEVICES else "no-adapter"
+ROOT = Path("/sys/class/net") / NIC
+NM = "/usr/bin/nmcli"
+ET = "/usr/bin/ethtool"
+METRICS = ("rx_bytes","tx_bytes","rx_errors","tx_errors","collisions","rx_dropped")
+def read(key):
+    try: return (ROOT/key).read_text().strip()
+    except OSError: return ""
+def sample():
+    values = [read("statistics/"+k) for k in METRICS]
+    return [int(v) if v.isdigit() else None for v in values]
+def delta(a,b):
+    return b-a if a is not None and b is not None and b>=a else None
+def rate(n,seconds):
+    if n is None or seconds<=0: return "—"
+    speed=n*8/seconds/1e6
+    return f"{speed:.2f} Mbps" if speed>=1 else f"{speed*1000:.1f} kbps"
+def link():
+    carrier=read("carrier")
+    speed, duplex=read("speed"),read("duplex")
+    if carrier!="1": return ("Cable disconnected" if carrier=="0" else "Link unavailable","Check the cable and interface","warn")
+    if not speed.isdigit() or duplex not in ("full","half"): return "Link detected","Waiting for speed and duplex","warn"
+    return f"{int(speed):,} Mbps",duplex.title()+" duplex","good" if int(speed)>=1000 and duplex=="full" else "warn"
+def run(args,timeout=8):
+    if Path("/.flatpak-info").exists():
+        args=["/usr/bin/flatpak-spawn","--host","--env=LC_ALL=C",*args]
+    p=subprocess.run(args,capture_output=True,text=True,timeout=timeout,env=dict(os.environ,LC_ALL="C"))
+    if p.returncode or (p.stderr.strip() and '/usr/bin/ss' in args):
+        raise RuntimeError((p.stderr or p.stdout or "Request cancelled or failed.").strip()[:230])
+    return p.stdout.strip()
+def negotiation(device):
+    data=run([ET,device])
+    def flag(name):
+        m=re.search(r"^\s*"+name+r":\s*(\w+)",data,re.M)
+        return m[1].title() if m else "Unknown"
+    return "PC auto-negotiation  "+flag("Auto-negotiation")+"    ·    Partner advertises it  "+flag("Link partner advertised auto-negotiation")
+def repair(index):
+    if index in (0,1) and NIC not in interfaces():
+        raise RuntimeError("Adapter disconnected. Reopen the app after plugging it in.")
+    if index==0:
+        run(["/usr/bin/pkexec",ET,"-r",NIC],120)
+    elif index==1:
+        uuid=run([NM,"-g","GENERAL.CON-UUID","device","show",NIC])
+        if not re.fullmatch(r"[a-fA-F0-9-]{36}",uuid):
+            raise RuntimeError("No active wired profile. Connect using KDE’s network menu first.")
+        run([NM,"--wait","30","connection","up","uuid",uuid,"ifname",NIC],35)
+    elif index==2:
+        run(["/usr/bin/resolvectl","flush-caches"])
+    else: raise ValueError(index)
+CSS=b"""
+window {background:#121923; color:#f0f5fc; font-size:14px;}
+.card {background:#1c2736; border-radius:14px; padding:16px;}
+.title {font-size:21px;font-weight:700;}
+.big {font-size:34px;font-weight:800;}
+.good {color:#6be3be;}
+.warn {color:#ffbd78;}
+.muted {color:#afc0d5;font-size:13px;}
+.number {font-weight:600; font-variant-numeric:tabular-nums;}
+button {background:#29394d;color:#eef6ff;border:none;border-radius:9px;padding:10px 14px;box-shadow:none;}
+button:hover {background:#38516d;}
+button.primary {background:#82c3ff;color:#10243a;font-weight:700;}
+button.primary:hover {background:#aedaff;}
+button:checked {background:#315f82;color:white;}
+expander title {color:#82c3ff;}
+button:disabled {opacity:0.55;}
+"""
+def label(s="",style="",x=0):
+    return Gtk.Label(label=s,xalign=x,css_classes=style.split(),selectable=True)
+def box(vertical=False,spacing=8):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,spacing=spacing)
+def row(parent,left,right):
+    b=box()
+    left.set_hexpand(True)
+    b.append(left); b.append(right); parent.append(b)
+class Dashboard:
+    def __init__(self,app):
+        css=Gtk.CssProvider()
+        css.load_from_string(CSS.decode())
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,800)
+        self.w=Gtk.ApplicationWindow(application=app,title="Fix Ethernet",default_width=565,default_height=690)
+        body=box(True,12)
+        for side in ("top","bottom","start","end"): getattr(body,"set_margin_"+side)(18)
+        self.w.set_child(body)
+        self.selector=Gtk.DropDown.new_from_strings(DEVICES or ["No Ethernet adapter"])
+        self.selector.set_sensitive(len(DEVICES)>1)
+        self.selector.connect("notify::selected",self.select)
+        row(body,label("Fix Ethernet","title"),self.selector)
+        tabs=Gtk.Stack(vexpand=True,transition_type=Gtk.StackTransitionType.CROSSFADE)
+        switcher=Gtk.StackSwitcher(stack=tabs,halign=Gtk.Align.CENTER)
+        body.append(switcher)
+        body.append(tabs)
+        body=box(True,12)
+        scroller=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller.set_child(body)
+        tabs.add_titled(scroller,"link","Ethernet")
+        self.privacy=PrivacyPanel(self.w,NIC,run)
+        tabs.add_titled(self.privacy.view,"privacy","Network Privacy")
+        card=box(True,8); card.add_css_class("card"); body.append(card)
+        self.speed=label(); self.duplex=label()
+        row(card,self.speed,self.duplex)
+        self.auto=label("Reading negotiation…","muted"); card.append(self.auto)
+        card.append(Gtk.Separator())
+        self.down=label("↓ Receive   —","number"); self.up=label("↑ Send   —","number")
+        row(card,self.down,self.up)
+        stats=box(True,6);stats.add_css_class("card");body.append(stats)
+        grid=Gtk.Grid(column_spacing=15,row_spacing=6)
+        stats.append(grid)
+        for i,s in enumerate(("Interface counters","Total","This session")):
+            h=label(s,"muted",1 if i else 0); h.set_hexpand(i==0); grid.attach(h,i,0,1,1)
+        self.counts=[]
+        for i,s in enumerate(("Receive errors","Send errors","Collisions","Dropped receives"),1):
+            grid.attach(label(s),0,i,1,1)
+            a,b=label("","number",1),label("","number",1)
+            grid.attach(a,1,i,1,1);grid.attach(b,2,i,1,1);self.counts.append((a,b))
+        self.buttons=[]
+        for i,(name,desc) in enumerate([("Renegotiate","Slow link or half duplex"),("Reconnect","Reactivate the current wired profile"),("Clear DNS cache","Sites fail to resolve by name")]):
+            btn=Gtk.Button(label=name,width_request=152)
+            if i==0: btn.add_css_class("primary")
+            btn.connect("clicked",self.ask,i)
+            self.buttons.append(btn);row(body,label(desc),btn)
+        self.status=label("Link speed is local. Traffic updates every second.","muted")
+        self.status.set_wrap(True);self.status.set_max_width_chars(55)
+        body.append(self.status)
+        self.base=self.prev=sample();self.then=time.monotonic()
+        self.tick();GLib.timeout_add_seconds(1,self.tick)
+        self.refresh(); GLib.timeout_add_seconds(15,self.refresh)
+        if not DEVICES:
+            self.status.set_label("Plug in a wired adapter and reopen Fix Ethernet.")
+            for btn in self.buttons[:2]: btn.set_sensitive(False)
+        self.w.present()
+    def select(self,widget,pspec):
+        global NIC,ROOT
+        NIC=DEVICES[widget.get_selected()]
+        ROOT=Path("/sys/class/net")/NIC
+        self.base=self.prev=sample()
+        self.then=time.monotonic()
+        self.privacy.switch(NIC)
+        self.status.set_label("Counters restarted for "+NIC)
+        self.auto.set_label("Reading negotiation…")
+        self.tick()
+        self.refresh()
+    def tick(self):
+        s,d,c=link()
+        self.speed.set_label(s);self.speed.set_css_classes(["big",c])
+        self.duplex.set_label(d);self.duplex.set_css_classes([c])
+        cur=sample();now=time.monotonic()
+        for i,(a,b) in enumerate(self.counts,2):
+            diff=delta(self.base[i],cur[i])
+            a.set_label("—" if cur[i] is None else f"{cur[i]:,}")
+            b.set_label("—" if diff is None else f"+{diff:,}")
+            b.set_css_classes(["number","warn" if diff else "muted"])
+        for i,(widget,name) in enumerate(((self.down,"↓ Receive"),(self.up,"↑ Send"))):
+            widget.set_label(name+"   "+rate(delta(self.prev[i],cur[i]),now-self.then))
+        self.prev=cur; self.then=now
+        return True
+    def refresh(self):
+        device=NIC
+        def display(msg):
+            if device==NIC: self.auto.set_label(msg)
+        def worker():
+            try: msg=negotiation(device)
+            except (OSError,RuntimeError,subprocess.TimeoutExpired): msg="Negotiation details unavailable"
+            GLib.idle_add(display,msg)
+        threading.Thread(target=worker,daemon=True).start()
+        return True
+    def ask(self,btn,i):
+        if i==2: self.start(i);return
+        dialog=Gtk.MessageDialog(transient_for=self.w,modal=True,text=btn.get_label()+" Ethernet?",secondary_text="This may briefly interrupt your wired connection. If it stays offline, reconnect from KDE’s network menu.")
+        dialog.add_button("Cancel",Gtk.ResponseType.CANCEL)
+        dialog.add_button(btn.get_label(),Gtk.ResponseType.OK)
+        def response(d,r):
+            d.destroy()
+            if r==Gtk.ResponseType.OK: self.start(i)
+        dialog.connect("response",response);dialog.present()
+    def start(self,i):
+        self.selector.set_sensitive(False)
+        for btn in self.buttons: btn.set_sensitive(False)
+        self.status.set_label("Working…")
+        def worker():
+            try:
+                repair(i)
+                if i!=2:
+                    GLib.idle_add(self.status.set_label,"Checking Ethernet in five seconds…")
+                    time.sleep(5)
+                s,d,_=link()
+                msg="DNS cache cleared." if i==2 else f"Link check: {s} · {d}"
+            except (RuntimeError,OSError,subprocess.TimeoutExpired) as e: msg="Could not complete the request. "+str(e)
+            GLib.idle_add(self.finish,msg)
+        threading.Thread(target=worker,daemon=True).start()
+    def finish(self,msg):
+        self.status.set_label(msg);self.refresh()
+        self.selector.set_sensitive(len(DEVICES)>1)
+        for j,btn in enumerate(self.buttons): btn.set_sensitive(bool(DEVICES) or j==2)
+        note=Gio.Notification.new("Fix Ethernet")
+        note.set_body(msg)
+        self.w.get_application().send_notification("result",note)
+if __name__=="__main__":
+    app=Gtk.Application(application_id="local.network.FixEthernet")
+    def activate(a):
+        if a.get_active_window(): a.get_active_window().present()
+        else: Dashboard(a)
+    app.connect("activate",activate)
+    app.run()

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fix Ethernet
+Comment=Monitor Ethernet, compare privacy settings and repair your connection
+Exec=fix-ethernet
+Icon=network-wired
+Terminal=false
+Categories=Network;
+Keywords=Internet;Speed;LAN;Reset;Gigabit;DNS;Privacy;
